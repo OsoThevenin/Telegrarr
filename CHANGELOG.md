@@ -11,6 +11,22 @@
 - The old interface. Old `/ui/...` addresses and `#/channels` bookmarks open the same
   screen, and an installed app moves over by itself and drops the old offline files.
 
+### Fixed
+- Anime absolute episode numbers (#117). On a TV Channel mapped to a TVDB series, an
+  episode-only number such as `525 - Títol` is read as an absolute episode and
+  published under the season and episode Sonarr numbers it, keeping the absolute
+  number in the title: `Detective.Conan.S12E05.525…`. The `S2204_848` form reads as
+  season 22, episode 4, absolute 848. Without a mapping, with Sonarr unreachable, or
+  for a number Sonarr doesn't list, the Release stays season 1 as before. Sonarr's
+  episode list is fetched once per series per Scan.
+- Two-part episodes marked "(1A/2A Part)" or "(I)/(Ii)/(Iii)" get distinct titles
+  (`…S12E05.525.Part2…`) when the part resolver can't give each its own episode.
+- Newznab: `ep` without `season`, and a numeric `q`, match the absolute episode;
+  `offset` pages through results (the response reports `offset` and `total`); the
+  plain feed lists the newest Releases first.
+- Existing season-1 Releases from an episode-only number are moved to their real
+  season and episode at startup and when a Channel is remapped, unless already grabbed.
+
 ## 1.2.0 — History fetch, per-transfer pause, and env-based deployment (2026-11-06)
 
 ### Added

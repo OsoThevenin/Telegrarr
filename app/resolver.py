@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Awaitable, Callable
 
-from . import connect, tmdb
+from . import connect, episode_listings, tmdb
 from .namer import part_number, strip_part
 
 log = logging.getLogger("resolver")
@@ -87,14 +87,16 @@ def match_part(listing: Listing, base_title: str, part: int, episode: int) -> in
     return episode
 
 
-def _sources(tmdb_id: int | None, tvdb_id: int | None) -> list[tuple[str, Callable[[int], Awaitable[Listing]]]]:
+def _sources(tmdb_id: int | None, tvdb_id: int | None) -> list[tuple[str, Callable[[int], Awaitable[Listing | None]]]]:
+    """Season listings to try, in order; a source answers None when it is unavailable."""
     sources = []
     if tmdb_id:
         for name, language in (("tmdb-ca", "ca-ES"), ("tmdb-en", "en-US")):
             sources.append((name, lambda season, lang=language: tmdb.season_episodes(tmdb_id, season, lang)))
     if tvdb_id:
-        async def sonarr(season: int) -> Listing:
-            return [(e.episode, e.title) for e in await connect.sonarr_episodes(tvdb_id, season)]
+        async def sonarr(season: int) -> Listing | None:
+            episodes = await episode_listings.series_episodes(tvdb_id)
+            return None if episodes is None else [(e.episode, e.title) for e in episodes if e.season == season]
         sources.append(("sonarr", sonarr))
     return sources
 
@@ -115,6 +117,8 @@ async def resolve_part(*, tmdb_id: int | None, tvdb_id: int | None, season: int 
             listing = await fetch(season)
         except (tmdb.TMDBError, connect.ArrError) as e:
             log.info("part resolution: %s unavailable for S%02d: %s", name, season, e)
+            continue
+        if listing is None:
             continue
         resolved = match_part(listing, base_title, part, episode)
         if resolved is not None:

@@ -25,6 +25,9 @@ TEMPORADA_RE = re.compile(
     rf"\bTemporada{_SEP}(\d{{1,2}})[\s.,\-]*(?:Cap[ií]tol|Cap|Episodi|Ep|C)[\s.\-]*(\d{{1,3}})(?!\d)", re.I)
 SEASON_EP_RE = re.compile(rf"(?<![a-z0-9])S{_SEP}(\d{{1,2}}){_SEP}E{_SEP}(\d{{1,3}})", re.I)
 T_C_RE = re.compile(r"(?<![a-z0-9])T(\d{1,2})[CE](\d{1,3})(?![a-z0-9])", re.I)
+# "S2204 848": season 22, episode 4, then the absolute episode number (anime channels)
+SEASON_EP_ABS_RE = re.compile(r"(?<![a-z0-9])S(\d{2})(\d{2})[\s.\-]+(\d{1,4})(?![\da-z])", re.I)
+# an absolute episode number right after an SxxEyy marker ("S22E04 848")
 # NxNN with an optional double-episode range: 1x01-02, 1x01-1x02
 ALT_SE_RE = re.compile(r"(?<!\d)(\d{1,2})x(\d{1,3})(?:-(?:\d{1,2}x)?(\d{1,3}))?(?![\da-z])", re.I)
 EP_ONLY_RE = re.compile(
@@ -38,7 +41,8 @@ BARE_NUMBER_RE = re.compile(
 # a number right after one of these words is a codec, disc or part, not an episode
 _NOT_EPISODE_WORDS = {"h", "x", "part", "vol", "disc", "disk", "cd", "dvd", "top"}
 _LAST_WORD_RE = re.compile(r"(\w+)[\s.\-]*$")
-_SEASON_EPISODE_RES = (SEASON_EPISODE_WORD_RE, TEMPORADA_RE, SEASON_EP_RE, T_C_RE, ALT_SE_RE)
+_SEASON_EPISODE_RES = (SEASON_EPISODE_WORD_RE, TEMPORADA_RE, SEASON_EP_ABS_RE, SEASON_EP_RE,
+                       T_C_RE, ALT_SE_RE)
 DATE_RE = re.compile(r"(20\d{2})[.\-_ ](\d{1,2})[.\-_ ](\d{1,2})")
 # underscore/dot are word chars, so \b fails around them — use explicit boundaries
 QUALITY_RE = re.compile(r"(?<![a-z0-9])(2160p|1440p|1080p|720p|480p|4k|uhd)(?![a-z0-9])", re.I)
@@ -72,6 +76,7 @@ class EpisodeMarker(NamedTuple):
     episode_end: int | None
     start: int
     end: int
+    absolute: int | None = None   # absolute episode number: an episode-only marker's, or one after SxxEyy
 
 
 def _normalise(text: str) -> str:
@@ -99,24 +104,35 @@ def find_episode_marker(text: str, bare: bool = False) -> EpisodeMarker | None:
     for rx in _SEASON_EPISODE_RES:
         m = rx.search(text)
         if m:
-            episode = int(m.group(2))
-            raw_end = m.group(3) if rx is ALT_SE_RE else None
-            return EpisodeMarker(int(m.group(1)), episode, _range_end(episode, raw_end), m.start(), m.end())
+            return _season_marker(rx, m)
     m = EP_ONLY_RE.search(text) or (_bare_number(text) if bare else None)
     if m:
-        return EpisodeMarker(None, int(m.group(1)), None, m.start(), m.end())
+        episode = int(m.group(1))
+        return EpisodeMarker(None, episode, None, m.start(), m.end(), absolute=episode)
     return None
 
 
+def _season_marker(rx: re.Pattern, m: re.Match) -> EpisodeMarker:
+    season, episode = int(m.group(1)), int(m.group(2))
+    if rx is SEASON_EP_ABS_RE:
+        return EpisodeMarker(season, episode, None, m.start(), m.end(), absolute=int(m.group(3)))
+    raw_end = m.group(3) if rx is ALT_SE_RE else None
+    return EpisodeMarker(season, episode, _range_end(episode, raw_end), m.start(), m.end())
+
+
 def extract_episode(text: str, bare: bool = False) -> dict:
-    """Best-effort {season, episode, episode_end, date, quality}."""
-    out = {"season": None, "episode": None, "episode_end": None, "date": None, "quality": None}
+    """Best-effort {season, episode, episode_end, absolute, date, quality}.
+
+    An episode-only marker has no season and its number is the ``absolute`` one."""
+    out = {"season": None, "episode": None, "episode_end": None, "absolute": None,
+           "date": None, "quality": None}
     if not text:
         return out
     text = _normalise(text)
     marker = find_episode_marker(text, bare)
     if marker:
-        out["season"], out["episode"], out["episode_end"] = marker.season, marker.episode, marker.episode_end
+        out = {**out, "season": marker.season, "episode": marker.episode,
+               "episode_end": marker.episode_end, "absolute": marker.absolute}
     d = DATE_RE.search(text)
     if d:
         out["date"] = f"{d.group(1)}-{int(d.group(2)):02d}-{int(d.group(3)):02d}"
@@ -127,14 +143,17 @@ def extract_episode(text: str, bare: bool = False) -> dict:
 
 
 _EXTENSION_RE = re.compile(r"\.(mp4|mkv|avi|mov|webm|m4v|flv|wmv|ts|3gp)\s*$", re.I | re.M)
-# A "(1a Part)" / "(2a Part)" suffix is part of the episode title, not noise.
-_PART_RE = re.compile(r"\(\s*(\d+)\s*[aª]?\s*part\s*\)", re.I)
+# A "(1a Part)" / "(2a Part)" or "(I)" / "(Ii)" suffix is part of the episode title, not noise.
+_PART_RE = re.compile(r"\(\s*(?:(\d+)\s*[aª]?\s*part|(i{1,3}|iv))\s*\)", re.I)
+_ROMAN_PARTS = {"i": 1, "ii": 2, "iii": 3, "iv": 4}
 
 
 def part_number(text: str) -> int | None:
-    """N of a "(Na Part)" marker in a caption, file name or episode title."""
+    """N of a "(Na Part)" or roman "(I)"/"(Ii)" marker in a caption, file name or episode title."""
     m = _PART_RE.search(_normalise(text or ""))
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    return int(m.group(1)) if m.group(1) else _ROMAN_PARTS[m.group(2).lower()]
 
 
 def strip_part(text: str) -> str:
@@ -235,7 +254,8 @@ def group_key(msg_text: str, filename: str, message_id: int) -> str:
         part = part_number(filename) or part_number(msg_text)   # parts of one episode are distinct files
         return f"{key}P{part}" if part else key
     if info.get("episode"):
-        return f"E{info['episode']:03d}"
+        part = part_number(filename) or part_number(msg_text)
+        return f"E{info['episode']:03d}P{part}" if part else f"E{info['episode']:03d}"
     if info.get("date"):
         return f"D{info['date']}"
     return f"MID{message_id}"
@@ -297,11 +317,35 @@ RELEASE_GROUP = "TELEGRARR"
 LEGACY_RELEASE_GROUP = "TELEARR"    # upstream's group, still in titles indexed before the rename
 
 
-def _episode_tag(season: int, episode: int, episode_end: int | None) -> str:
-    if not episode:
+class EpisodeNumbers(NamedTuple):
+    """What a TV release title says about its episode: S22E04.848.Part2."""
+    season: int | None
+    episode: int | None
+    episode_end: int | None = None
+    absolute: int | None = None    # shown unless it is just the season-1 episode number
+    part: int | None = None        # shown for a part the resolver could not give its own episode
+
+
+def _episode_tag(numbers: EpisodeNumbers) -> str:
+    if not numbers.episode:
         return ""
-    tag = f"S{int(season or 1):02d}E{int(episode):02d}"
-    return f"{tag}E{int(episode_end):02d}" if episode_end else tag
+    season = int(numbers.season or 1)
+    tag = f"S{season:02d}E{int(numbers.episode):02d}"
+    if numbers.episode_end:
+        tag = f"{tag}E{int(numbers.episode_end):02d}"
+    if numbers.absolute and (season, numbers.episode) != (1, numbers.absolute):
+        tag = f"{tag}.{int(numbers.absolute)}"
+    return f"{tag}.Part{int(numbers.part)}" if numbers.part else tag
+
+
+# The episode part of a TV release title: S12E05, S01E01E02, S22E04.848, S12E05.525.Part2
+_EPISODE_TAG_RE = re.compile(r"(?<=\.)S\d{2,}E\d{2,}(?:E\d{2,})*(?:\.\d{1,4}(?=\.))?(?:\.Part\d+(?=\.))?")
+
+
+def with_episode_numbers(release_title: str, numbers: EpisodeNumbers) -> str:
+    """A TV release title with its episode tag rewritten to ``numbers``; unchanged
+    when the title has no episode tag."""
+    return _EPISODE_TAG_RE.sub(_episode_tag(numbers), release_title or "", count=1)
 
 
 def _release_show(show_title: str) -> str:
@@ -333,10 +377,11 @@ def with_series_title(release_title: str, show_title: str) -> str:
 
 def release_name(show_title: str, season: int, episode: int, quality: str = "",
                  kind: str = "tv", language: str = DEFAULT_LANGUAGE,
-                 episode_end: int | None = None, year: int | None = None) -> str:
+                 episode_end: int | None = None, year: int | None = None,
+                 absolute: int | None = None, part: int | None = None) -> str:
     """A scene-style, parser-friendly release title for Newznab consumers:
     Show.S03E13.CAT.1080p.WEB-DL.x264-TELEGRARR, movies Title.2019.CAT.1080p.WEB-DL.x264-TELEGRARR
-    (``year`` is for movies only)."""
+    (``year`` is for movies only; ``absolute`` and ``part`` for TV, see `EpisodeNumbers`)."""
     show = _release_show(show_title)
     q = _RELEASE_QUALITY.get((quality or "").lower(), DEFAULT_FALLBACK_QUALITY)
     lang = LANGUAGE_TOKENS.get(language, LANGUAGE_TOKENS[DEFAULT_LANGUAGE])
@@ -346,7 +391,7 @@ def release_name(show_title: str, season: int, episode: int, quality: str = "",
     else:
         # TV: no year of its own; a series title that carries one ("Old Show (1979)",
         # as Sonarr names it) keeps it, so Sonarr matches the release by name.
-        parts = [show, _episode_tag(season, episode, episode_end),
+        parts = [show, _episode_tag(EpisodeNumbers(season, episode, episode_end, absolute, part)),
                  lang, q, RELEASE_SOURCE, f"{RELEASE_CODEC}-{RELEASE_GROUP}"]
     return ".".join(p for p in parts if p)
 

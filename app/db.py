@@ -177,6 +177,7 @@ COLUMN_MIGRATIONS = (
     ("channels", "history_next_at", "INTEGER"),  # next batch's time (NULL: no scan finished yet)
     ("channels", "history_requested", "INTEGER NOT NULL DEFAULT 0"),  # 1: the operator asked for it
     ("channels", "history_floor", "INTEGER NOT NULL DEFAULT 0"),  # already read at and below this id
+    ("releases", "absolute_episode", "INTEGER"),  # anime: the absolute episode number (episode-only parses)
 )
 
 # download row statuses, grouped by what the code asks of a row

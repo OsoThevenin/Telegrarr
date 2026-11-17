@@ -7,6 +7,7 @@ import os
 import time
 import html
 import re
+import sqlite3
 import secrets
 from typing import NamedTuple
 from . import db, settings, __version__ as VERSION
@@ -110,16 +111,69 @@ _SCAN_WINDOW = 2000   # newest releases considered by one search (id filters app
 
 def _number_matches(wanted: str | int | None, actual: int | None) -> bool:
     """A requested season/ep matches only that number; unnumbered releases never match it."""
-    return wanted in (None, "") or (actual is not None and int(wanted) == actual)
+    return wanted in (None, "") or (actual is not None and _as_int(wanted) == actual)
 
 
-def search_releases(t="search", q="", season=None, ep=None, imdbid=None, limit=100,
-                    tvdbid=None, tmdbid=None):
+def _episode_matches(r: sqlite3.Row, season: str | int | None, ep: str | int | None) -> bool:
+    """``ep`` with a season is that season's episode; alone, it is the absolute
+    episode number (anime), or the episode of a release that has none."""
+    if season not in (None, "") or ep in (None, ""):
+        return _number_matches(season, r["season"]) and _number_matches(ep, r["episode"])
+    absolute = r["absolute_episode"]
+    return _number_matches(ep, absolute if absolute is not None else r["episode"])
+
+
+_TRAILING_NUMBER = re.compile(r"^(?P<text>.*?)\s*(?<!\S)(?P<number>\d{1,4})$")
+
+
+def _text_matches(ql: str, r: sqlite3.Row) -> bool:
+    """A lowercased ``q`` found in the series name or the release title; a numeric
+    last word ("detective conan 525") may instead be the absolute episode number."""
+    if not ql:
+        return True
+    show = (r["imdb_title"] or r["chtitle"] or "").lower()
+    title = (r["title"] or "").lower().replace(".", " ")
+    if ql in show or ql in title:
+        return True
+    m = _TRAILING_NUMBER.match(ql)
+    if not m or r["absolute_episode"] != int(m.group("number")):
+        return False
+    text = m.group("text")
+    return not text or text in show or text in title
+
+
+def _is_plain_feed(q, season, ep, tvdbid, tmdbid, imdbid) -> bool:
+    """No query, ids or numbers: the RSS feed *arr apps poll for new releases."""
+    return all(v in (None, "") for v in (q, season, ep, tvdbid, tmdbid, imdbid))
+
+
+def _matches_search_type(t: str, kind: str) -> bool:
+    if t in ("movie", "moviesearch"):
+        return kind == "movie"
+    if t in ("tvsearch", "tv-search", "tv"):
+        return kind != "movie"
+    return True
+
+
+class SearchPage(NamedTuple):
+    """One page of a release search, and how many releases matched in all."""
+    releases: list
+    offset: int
+    total: int
+
+
+def search(t="search", q="", season=None, ep=None, imdbid=None, limit=100,
+           tvdbid=None, tmdbid=None, offset=0) -> SearchPage:
+    """Releases matching a Newznab request, ``limit`` of them from ``offset``. The
+    plain feed lists the newest added first; searches, by season and episode."""
+    offset = max(0, offset or 0)
     id_where = _id_where(tvdbid, tmdbid, imdbid)
     if id_where is None:
-        return []
+        return SearchPage([], offset, 0)
     clauses, args = id_where
     where = " AND ".join(["ch.enabled = 1", *clauses])
+    order = ("r.added_at DESC, r.message_id DESC" if _is_plain_feed(q, season, ep, tvdbid, tmdbid, imdbid)
+             else "r.season DESC, r.episode DESC, r.added_at DESC")
     with db.conn() as c:
         rows = c.execute(
             f"""SELECT r.*, ch.title AS chtitle, ch.imdb_title, ch.kind, ch.tvdb_id,
@@ -127,27 +181,19 @@ def search_releases(t="search", q="", season=None, ep=None, imdbid=None, limit=1
                        COALESCE(r.movie_imdb_id, ch.imdb_id) AS imdb_id
                 FROM releases r JOIN channels ch ON ch.id = r.channel_id
                 WHERE {where}
-                ORDER BY r.season DESC, r.episode DESC, r.added_at DESC
+                ORDER BY {order}
                 LIMIT ?""", (*args, _SCAN_WINDOW)).fetchall()
     ql = (q or "").strip().lower()
-    want_movie = t in ("movie", "moviesearch")
-    want_tv = t in ("tvsearch", "tv-search", "tv")
-    out = []
-    for r in rows:
-        kind = r["kind"] or "tv"
-        if want_movie and kind != "movie":
-            continue
-        if want_tv and kind == "movie":
-            continue
-        show = (r["imdb_title"] or r["chtitle"] or "").lower()
-        if ql and ql not in show and ql not in (r["title"] or "").lower().replace(".", " "):
-            continue
-        if not (_number_matches(season, r["season"]) and _number_matches(ep, r["episode"])):
-            continue
-        out.append(r)
-        if len(out) >= limit:
-            break
-    return out
+    matched = [r for r in rows if _matches_search_type(t, r["kind"] or "tv") and _text_matches(ql, r)
+               and _episode_matches(r, season, ep)]
+    return SearchPage(matched[offset:offset + limit], offset, len(matched))
+
+
+def search_releases(t="search", q="", season=None, ep=None, imdbid=None, limit=100,
+                    tvdbid=None, tmdbid=None, offset=0) -> list[sqlite3.Row]:
+    """The releases of `search`'s page."""
+    return search(t, q=q, season=season, ep=ep, imdbid=imdbid, limit=limit,
+                  tvdbid=tvdbid, tmdbid=tmdbid, offset=offset).releases
 
 
 def _id_attrs(r) -> str:
@@ -159,7 +205,7 @@ def _id_attrs(r) -> str:
     return "".join(f'<newznab:attr name="{name}" value="{html.escape(str(v))}"/>' for name, v in ids if v)
 
 
-def feed_xml(base: str, releases) -> str:
+def feed_xml(base: str, releases, *, offset: int = 0, total: int | None = None) -> str:
     key = apikey()
     items = []
     for r in releases:
@@ -180,7 +226,7 @@ def feed_xml(base: str, releases) -> str:
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">'
         '<channel><title>Telegrarr</title><description>Telegram releases</description>'
-        f'<newznab:response offset="0" total="{len(items)}"/>'
+        f'<newznab:response offset="{offset}" total="{len(items) if total is None else total}"/>'
         f'{"".join(items)}</channel></rss>')
 
 
