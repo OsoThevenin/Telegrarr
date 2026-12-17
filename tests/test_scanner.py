@@ -84,3 +84,15 @@ def test_retry_failed_requeues_and_bounds(fresh_db, monkeypatch):
         b = c.execute("SELECT status, retry_count FROM downloads WHERE message_id=6").fetchone()
     assert a["status"] == "queued" and a["retry_count"] == 1   # retried, counter bumped
     assert b["status"] == "failed" and b["retry_count"] == scanner.MAX_DOWNLOAD_RETRIES  # exhausted
+
+
+def test_message_already_downloaded_under_an_older_group_key_is_not_downloaded_again(fresh_db):
+    from app import db, scanner
+    ch = _add_channel(db, -1, "A")
+    with db.conn() as c:   # a version without parts in group keys stored it as E525
+        c.execute("INSERT INTO downloads (channel_id,message_id,group_key,file_name,file_size,"
+                  "save_path,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                  (ch["id"], 42, "E525", "a.mp4", 1000, "/m/a.mp4", "completed", 0))
+
+    assert scanner._already_have(ch, "E525P2", 1000, message_id=42) is True
+    assert scanner._already_have(ch, "E525P1", 1000, message_id=43) is False

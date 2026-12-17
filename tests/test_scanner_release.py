@@ -75,7 +75,7 @@ def test_release_from_underscore_filename_double_episode():
 HARLOCK_FILE = "El Capità Harlock 01 - La bandera pirata de l'espai.mkv"
 
 
-def test_episode_only_file_publishes_as_season_one():
+def test_episode_only_file_on_an_unmapped_channel_publishes_as_season_one():
     from app import scanner
     msg = _message("", HARLOCK_FILE, dims=(1280, 720))
 

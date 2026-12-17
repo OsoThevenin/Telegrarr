@@ -663,10 +663,11 @@ async def newznab(request: Request, t: str = "", apikey: str = "", q: str = "",
         return Response('<?xml version="1.0"?><error code="100" description="Incorrect API key"/>',
                         media_type="application/xml", status_code=401)
     limit = max(1, min(limit, 200))
-    rels = arr.search_releases(t or "search", q=q, season=season or None,
-                               ep=ep or None, imdbid=imdbid or None, limit=limit,
-                               tvdbid=tvdbid or None, tmdbid=tmdbid or None)
-    return Response(arr.feed_xml(_base_url(request), rels), media_type="application/xml")
+    page = arr.search(t or "search", q=q, season=season or None,
+                      ep=ep or None, imdbid=imdbid or None, limit=limit,
+                      tvdbid=tvdbid or None, tmdbid=tmdbid or None, offset=max(0, offset))
+    return Response(arr.feed_xml(_base_url(request), page.releases, offset=page.offset, total=page.total),
+                    media_type="application/xml")
 
 
 @app.get("/api/newznab/nzb")

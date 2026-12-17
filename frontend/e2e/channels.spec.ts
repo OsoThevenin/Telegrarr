@@ -34,7 +34,10 @@ test.describe("channels", () => {
       const before = await card.boundingBox();
       await card.hover();
       const after = await card.boundingBox();
-      expect([after?.width, after?.height]).toEqual([before?.width, before?.height]);
+      // the hover lift is a translate: measured mid-transition the box keeps its size
+      // up to float noise (286.40625 vs 286.40623), which is not a layout change
+      expect(after?.width).toBeCloseTo(before?.width ?? 0, 2);
+      expect(after?.height).toBeCloseTo(before?.height ?? 0, 2);
     });
 
     await test.step("the Sheet of a series channel closes on Escape and gives focus back", async () => {
