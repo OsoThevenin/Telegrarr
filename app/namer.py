@@ -25,19 +25,23 @@ TEMPORADA_RE = re.compile(
     rf"\bTemporada{_SEP}(\d{{1,2}})[\s.,\-]*(?:Cap[ií]tol|Cap|Episodi|Ep|C)[\s.\-]*(\d{{1,3}})(?!\d)", re.I)
 SEASON_EP_RE = re.compile(rf"(?<![a-z0-9])S{_SEP}(\d{{1,2}}){_SEP}E{_SEP}(\d{{1,3}})", re.I)
 T_C_RE = re.compile(r"(?<![a-z0-9])T(\d{1,2})[CE](\d{1,3})(?![a-z0-9])", re.I)
-# "S2204 848": season 22, episode 4, then the absolute episode number (anime channels)
+# "S2204 848": season 22, episode 4, then the absolute episode number (anime channels);
+# a resolution in its place ("S0105 720") is no absolute number (see _RESOLUTION_HEIGHTS)
 SEASON_EP_ABS_RE = re.compile(r"(?<![a-z0-9])S(\d{2})(\d{2})[\s.\-]+(\d{1,4})(?![\da-z])", re.I)
-# an absolute episode number right after an SxxEyy marker ("S22E04 848")
+_RESOLUTION_HEIGHTS = {480, 576, 720, 1080, 1440, 2160}
 # NxNN with an optional double-episode range: 1x01-02, 1x01-1x02
 ALT_SE_RE = re.compile(r"(?<!\d)(\d{1,2})x(\d{1,3})(?:-(?:\d{1,2}x)?(\d{1,3}))?(?![\da-z])", re.I)
+# An episode-only number: 1-3 digits, or an absolute one from 1000 to 1899 (long
+# anime) that is not 1080 or 1440 (resolutions); years (19xx, 20xx) and 2160 never match.
+_EPISODE_ONLY_NUMBER = r"(\d{1,3}|1(?!080|440)[0-8]\d\d)"
 EP_ONLY_RE = re.compile(
-    r"(?<![a-z0-9])(?:(?:Cap[ií]tol|Cap|Episodi|Episode|Ep)[\s.\-]*|C)(\d{1,3})(?!\d)", re.I)
-# Opt-in last resort for series file names: a standalone 1-3 digit number between
-# separators ("Harlock 01 - Title", "Harlock.01.720p"). Not part of a decimal (5.1,
-# 1.5 GB), a day-first date (12-03-2021) or followed by a unit (700 MB, 10 bit).
+    rf"(?<![a-z0-9])(?:(?:Cap[ií]tol|Cap|Episodi|Episode|Ep)[\s.\-]*|C){_EPISODE_ONLY_NUMBER}(?!\d)", re.I)
+# Opt-in last resort for series file names: a standalone episode-only number between
+# separators ("Harlock 01 - Title", "Harlock.01.720p", "1050 - Title"). Not part of a
+# decimal (5.1, 1.5 GB), a day-first date (12-03-2021) or followed by a unit (700 MB, 10 bit).
 BARE_NUMBER_RE = re.compile(
-    r"(?<![^\s.\-])(?<!\d[.\-])(\d{1,3})(?![^\s.\-])(?!\.\d(?!\d))(?![.\-]\d{1,2}[.\-]\d{2,4})"
-    r"(?!\s*(?:mb|gb|kb|kbps|fps|bit)\b)", re.I)
+    rf"(?<![^\s.\-])(?<!\d[.\-]){_EPISODE_ONLY_NUMBER}(?![^\s.\-])"
+    r"(?!\.\d(?!\d))(?![.\-]\d{1,2}[.\-]\d{2,4})(?!\s*(?:mb|gb|kb|kbps|fps|bit)\b)", re.I)
 # a number right after one of these words is a codec, disc or part, not an episode
 _NOT_EPISODE_WORDS = {"h", "x", "part", "vol", "disc", "disk", "cd", "dvd", "top"}
 _LAST_WORD_RE = re.compile(r"(\w+)[\s.\-]*$")
@@ -115,7 +119,9 @@ def find_episode_marker(text: str, bare: bool = False) -> EpisodeMarker | None:
 def _season_marker(rx: re.Pattern, m: re.Match) -> EpisodeMarker:
     season, episode = int(m.group(1)), int(m.group(2))
     if rx is SEASON_EP_ABS_RE:
-        return EpisodeMarker(season, episode, None, m.start(), m.end(), absolute=int(m.group(3)))
+        number = int(m.group(3))
+        absolute = None if number in _RESOLUTION_HEIGHTS else number   # "S0105 720" is 720p
+        return EpisodeMarker(season, episode, None, m.start(), m.end(), absolute=absolute)
     raw_end = m.group(3) if rx is ALT_SE_RE else None
     return EpisodeMarker(season, episode, _range_end(episode, raw_end), m.start(), m.end())
 
