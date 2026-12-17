@@ -78,18 +78,22 @@ def _message_quality(channel, msg, parsed_quality):
     return quality_from_dims(width, height, fallback=parsed_quality or channel["fallback_quality"])
 
 
+_PARSED = object()   # build_release's default absolute number: the parsed one
+
+
 def build_release(channel, msg, fn, *, season: int | None = None, episode: int | None = None,
-                  absolute: int | None = None, part: int | None = None,
+                  absolute=_PARSED, part: int | None = None,
                   series_name: str | None = None) -> dict:
     """What a Telegram media message is published as on the Newznab feed.
 
-    ``season``/``episode``/``absolute`` override the parsed numbers (a translated
-    absolute number, a resolved two-part episode); ``part`` adds the part to the
-    title. ``series_name`` starts the title (see `series_titles.series_name`); by
-    default it is taken from the cache, without asking Sonarr."""
+    ``season``/``episode`` override the parsed numbers (a translated absolute
+    number, a resolved two-part episode) and ``absolute`` the parsed absolute
+    number (None: the episode has none); ``part`` adds the part to the title.
+    ``series_name`` starts the title (see `series_titles.series_name`); by default
+    it is taken from the cache, without asking Sonarr."""
     parsed = _parse_episode(channel, msg, fn)
-    overrides = {"season": season, "episode": episode, "absolute": absolute}
-    info = {**parsed, **{k: v for k, v in overrides.items() if v is not None}}
+    overrides = {k: v for k, v in (("season", season), ("episode", episode)) if v is not None}
+    info = {**parsed, **overrides, **({} if absolute is _PARSED else {"absolute": absolute})}
     season, episode = info.get("season") or 0, info.get("episode") or 0
     quality = _message_quality(channel, msg, info.get("quality"))
     show = display_title(channel)
@@ -117,8 +121,9 @@ def _resolve_path(channel, msg, fn):
                            info.get("episode") or 0, fn, ep_title)
 
 
-def _already_have(channel, gk, size) -> bool:
-    """True if this episode (group_key) is already grabbed for this SHOW.
+def _already_have(channel, gk, size, message_id: int | None = None) -> bool:
+    """True if this episode (group_key) is already grabbed for this SHOW, or this
+    very message (``message_id``) is, whatever group key it was stored under.
 
     When a channel is mapped to a title (imdb_id/imdb_title), dedup spans every
     channel sharing that mapping — so adding a second source channel for the same
@@ -135,17 +140,19 @@ def _already_have(channel, gk, size) -> bool:
         args.append(imdb_title)
     with db.conn() as c:
         if conds:
-            args.append(gk)
+            args.extend([gk, channel["id"], message_id])
             row = c.execute(
                 f"""SELECT d.status, d.file_size FROM downloads d
                     JOIN channels ch ON ch.id = d.channel_id
-                    WHERE ({' OR '.join(conds)}) AND d.group_key=?
+                    WHERE (({' OR '.join(conds)}) AND d.group_key=?)
+                       OR (d.channel_id=? AND d.message_id=?)
                     ORDER BY d.file_size DESC LIMIT 1""", args).fetchone()
         else:
             row = c.execute(
                 """SELECT status, file_size FROM downloads
-                   WHERE channel_id=? AND group_key=? ORDER BY file_size DESC LIMIT 1""",
-                (channel["id"], gk)).fetchone()
+                   WHERE channel_id=? AND (group_key=? OR message_id=?)
+                   ORDER BY file_size DESC LIMIT 1""",
+                (channel["id"], gk, message_id)).fetchone()
     return bool(row and row["status"] in ("completed", *db.ACTIVE_STATUSES, db.PAUSED_STATUS)
                 and row["file_size"] >= size)
 
@@ -189,14 +196,15 @@ def _log_resolution(channel, rel: dict, found: "resolver.Resolution") -> None:
                                source=found.source), channel_id=channel["id"])
 
 
-async def _translated(channel, msg, fn, rel: dict, name: str) -> dict:
-    """``rel`` with an episode-only number translated, as an absolute episode, to
-    the season and episode Sonarr lists it under; unchanged when it can't be."""
+async def _translated(channel, msg, fn, rel: dict, name: str) -> dict | None:
+    """``rel`` with an episode-only number translated, as an absolute episode of an
+    anime series, to the season and episode Sonarr lists it under; None when it
+    can't be (not episode-only, not anime, Sonarr unavailable or no such episode)."""
     if not rel["episode_only"]:
-        return rel
+        return None
     found = await episode_listings.translate(channel["tvdb_id"], rel["absolute"])
     if found is None:
-        return rel
+        return None
     return build_release(channel, msg, fn, season=found.season, episode=found.episode, series_name=name)
 
 
@@ -222,17 +230,22 @@ async def build_resolved_release(channel, msg, fn) -> dict:
            "parsed_episode": None, "episode_source": None}
     if not _is_mapped_series(channel):
         return rel
-    rel = {**await _translated(channel, msg, fn, rel, name), "parsed_episode": None, "episode_source": None}
+    translated = await _translated(channel, msg, fn, rel, name)
+    rel = {**(translated or rel), "parsed_episode": None, "episode_source": None}
     found = await resolver.resolve_part(tmdb_id=channel["tmdb_id"], tvdb_id=channel["tvdb_id"],
                                         season=rel["season"], episode=rel["episode"],
-                                        episode_title=rel["episode_title"])
+                                        episode_title=rel["episode_title"],
+                                        sonarr_first=translated is not None)
     if found is None:
         return rel
     _log_resolution(channel, rel, found)
     kept = found.episode == rel["episode"]
     absolute = rel["absolute"] if kept else await _moved_absolute(channel, rel, found.episode)
+    # a part tag only tells apart parts that share one episode
+    shares_episode = kept and not found.own_episode
     resolved = build_release(channel, msg, fn, season=rel["season"], episode=found.episode,
-                             absolute=absolute, part=part_number(rel["episode_title"]) if kept else None,
+                             absolute=absolute,
+                             part=part_number(rel["episode_title"]) if shares_episode else None,
                              series_name=name)
     return {**resolved, "parsed_episode": rel["episode"], "episode_source": found.source}
 
@@ -247,7 +260,7 @@ async def _record_release(channel, msg, size, fn, gk, *, replaces=()):
              parsed_episode,episode_source,absolute_episode)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(channel_id,message_id) DO UPDATE SET
-              title=excluded.title, season=excluded.season, episode=excluded.episode,
+              group_key=excluded.group_key, title=excluded.title, season=excluded.season, episode=excluded.episode,
               quality=excluded.quality, size=excluded.size,
               parsed_episode=excluded.parsed_episode, episode_source=excluded.episode_source,
               absolute_episode=excluded.absolute_episode""",
@@ -309,7 +322,7 @@ async def _index_messages(client, channel, messages, *, may_queue=True, from_his
     with episode_listings.scope():   # one Sonarr episode list per series for the whole batch
         for gk, (msg, size, fn) in _best_per_group(messages).items():
             offered = await _index_release(channel, msg, size, fn, gk, from_history=from_history)
-            if offered and auto_download and not _already_have(channel, gk, size):
+            if offered and auto_download and not _already_have(channel, gk, size, msg.id):
                 await _enqueue(client, channel, msg, size, fn, gk)
 
 

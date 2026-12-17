@@ -35,10 +35,10 @@ def _sonarr_episode(season: int, episode: int, absolute: int | None, title: str)
             "absoluteEpisodeNumber": absolute, "title": title}
 
 
-async def _connect_sonarr(arr_app, arrs, episodes=CONAN_EPISODES) -> None:
+async def _connect_sonarr(arr_app, arrs, episodes=CONAN_EPISODES, series_type="anime") -> None:
     (await arr_app.http.patch("/api/settings", json={"sonarr_url": "http://sonarr.test:8989",
                                                      "sonarr_key": SONARR_KEY})).raise_for_status()
-    arrs.sonarr.series.append({"id": SERIES_ID, "tvdbId": TVDB_ID, "title": SHOW})
+    arrs.sonarr.series.append({"id": SERIES_ID, "tvdbId": TVDB_ID, "title": SHOW, "seriesType": series_type})
     arrs.sonarr.episodes.extend(_sonarr_episode(*e) for e in episodes)
 
 
@@ -51,8 +51,8 @@ async def _mapped_channel(arr_app, fake_tmdb) -> dict:
     return r.raise_for_status().json()
 
 
-async def _conan_channel(arr_app, fake_tmdb, arrs, episodes=CONAN_EPISODES) -> dict:
-    await _connect_sonarr(arr_app, arrs, episodes)
+async def _conan_channel(arr_app, fake_tmdb, arrs, episodes=CONAN_EPISODES, series_type="anime") -> dict:
+    await _connect_sonarr(arr_app, arrs, episodes, series_type)
     return await _mapped_channel(arr_app, fake_tmdb)
 
 
@@ -344,3 +344,116 @@ def test_a_number_after_season_and_episode_stays_part_of_the_episode_title():
     info = namer.extract_episode("Show S03E05 - 12 Monkeys")
 
     assert (info["season"], info["episode"], info["absolute"]) == (3, 5, None)
+
+
+# ── review follow-ups (#118) ─────────────────────────────────────────
+SPLIT_SPARKS = (*CONAN_EPISODES[:2], (12, 5, 525, "Sparks of Blue Hatred (1)"),
+                (12, 6, 526, "Sparks of Blue Hatred (2)"))
+
+
+@pytest.mark.asyncio
+async def test_retitling_gives_the_two_stored_parts_of_an_episode_distinct_titles(arr_app, fake_tmdb, arrs):
+    from app import release_titles
+    await _indexed_before_translation(arr_app, fake_tmdb, arrs, SPARKS_PART_ONE, SPARKS_PART_TWO)
+
+    await release_titles.refresh_all()
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S12E05.525.Part1.{TAIL}",
+                                             f"Detective.Conan.S12E05.525.Part2.{TAIL}"]
+
+
+# a standard (not anime) series whose Sonarr listing has absolute numbers too:
+# a channel's "12" is season 1's twelfth episode, never absolute 12 (S02E02)
+STANDARD_EPISODES = ((1, 1, 1, "Pilot"), (2, 2, 12, "The Second"))
+
+
+@pytest.mark.asyncio
+async def test_standard_series_episode_numbers_are_not_translated(arr_app, fake_tmdb, arrs):
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs, STANDARD_EPISODES, series_type="standard")
+
+    await _publish(arr_app, channel, "12 - Un episodi.mp4")
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S01E12.{TAIL}"]
+
+
+@pytest.mark.asyncio
+async def test_retitling_leaves_a_standard_series_season_one_release_alone(arr_app, fake_tmdb, arrs):
+    from app import db, release_titles
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs, STANDARD_EPISODES, series_type="standard")
+    await _publish(arr_app, channel, "12 - Un episodi.mp4")
+    with db.conn() as c:
+        c.execute("UPDATE releases SET absolute_episode=NULL")
+
+    assert await release_titles.refresh_all() == 0
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S01E12.{TAIL}"]
+
+
+@pytest.mark.asyncio
+async def test_four_digit_absolute_number_is_translated(arr_app, fake_tmdb, arrs):
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs, (*CONAN_EPISODES, (29, 10, 1050, "Later")))
+
+    await _publish(arr_app, channel, "1050 - Un cas.mp4")
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S29E10.1050.{TAIL}"]
+
+
+@pytest.mark.asyncio
+async def test_first_part_with_its_own_episode_carries_no_part_tag(arr_app, fake_tmdb, arrs):
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs, SPLIT_SPARKS)
+
+    await _publish(arr_app, channel, "525 - Sparks of Blue Hatred (1A Part).mp4")
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S12E05.525.{TAIL}"]
+
+
+@pytest.mark.asyncio
+async def test_translated_part_follows_sonarr_before_tmdb(arr_app, fake_tmdb, arrs):
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs, SPLIT_SPARKS)
+    # TMDB splits its seasons differently: the same parts are its S12E07/E08
+    fake_tmdb.add_season(TMDB_ID, 12, {7: {"en-US": "Sparks of Blue Hatred (1)"},
+                                       8: {"en-US": "Sparks of Blue Hatred (2)"}})
+
+    await _publish(arr_app, channel, "525 - Sparks of Blue Hatred (2A Part).mp4")
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S12E06.526.{TAIL}"]
+
+
+async def _rescan(arr_app, channel: dict) -> None:
+    """Read the channel's messages again, as a history re-read does."""
+    from app import db
+    with db.conn() as c:
+        c.execute("UPDATE channels SET last_message_id=0, last_scanned_at=NULL WHERE id=?", (channel["id"],))
+    await arr_app.scan(channel["id"])
+
+
+def _group_keys() -> list[str]:
+    from app import db
+    with db.conn() as c:
+        return sorted(r["group_key"] for r in c.execute("SELECT group_key FROM releases"))
+
+
+@pytest.mark.asyncio
+async def test_reindexing_a_release_updates_its_stored_group_key(arr_app, fake_tmdb, arrs):
+    from app import db
+    channel = await _conan_channel(arr_app, fake_tmdb, arrs)
+    arr_app.telegram.post(CHAT, text="Capítol 525 (2a Part)", file_name="a.mp4")
+    await arr_app.scan(channel["id"])
+    with db.conn() as c:   # as a version without parts in group keys stored it
+        c.execute("UPDATE releases SET group_key='E525'")
+
+    await _rescan(arr_app, channel)
+
+    assert _group_keys() == ["E525P2"]
+
+
+@pytest.mark.asyncio
+async def test_retitling_takes_the_channels_number_of_a_moved_part_as_the_absolute(arr_app, fake_tmdb, arrs):
+    from app import db, release_titles
+    await _indexed_before_translation(arr_app, fake_tmdb, arrs, "525 - Espurnes Blaves.mp4")
+    with db.conn() as c:   # the old resolver moved it to S01E526
+        c.execute("UPDATE releases SET episode=526, parsed_episode=525, "
+                  "title=REPLACE(title, 'S01E525', 'S01E526')")
+
+    await release_titles.refresh_all()
+
+    assert await _series_titles(arr_app) == [f"Detective.Conan.S12E05.525.{TAIL}"]

@@ -205,24 +205,40 @@ def _absolute(raw) -> int | None:
         return None
 
 
-async def sonarr_series_episodes(tvdb_id: int) -> list[Episode]:
-    """Every episode, all seasons, of the Sonarr series with ``tvdb_id``, by season
-    and episode number.
+@dataclass(frozen=True)
+class SeriesListing:
+    """A Sonarr series' episodes and whether Sonarr numbers it as anime."""
+    anime: bool                  # seriesType "anime": episode-only numbers are absolute
+    episodes: list[Episode]
 
-    Empty when Sonarr does not know the series. Raises ArrError when Sonarr is not
-    configured or the request fails, so callers can fall back.
+
+ANIME_SERIES_TYPE = "anime"
+
+
+async def sonarr_series_listing(tvdb_id: int) -> SeriesListing:
+    """Every episode, all seasons, of the Sonarr series with ``tvdb_id``, by season
+    and episode number, and the series' type.
+
+    No episodes (not anime) when Sonarr does not know the series. Raises ArrError
+    when Sonarr is not configured or the request fails, so callers can fall back.
     """
     target = configured("sonarr")
     series = await _sonarr_series(target, tvdb_id)
     if not series:
-        return []
+        return SeriesListing(False, [])
     rows = await _request(target, "GET", "/episode", params={"seriesId": series[0]["id"]})
     if not isinstance(rows, list):
         raise ArrError("err.arr.bad_shape", app=target.title, url=target.url)
     episodes = [Episode(int(e["seasonNumber"]), int(e["episodeNumber"]), str(e.get("title") or ""),
                         _absolute(e.get("absoluteEpisodeNumber")))
                 for e in rows if isinstance(e, dict) and "seasonNumber" in e and "episodeNumber" in e]
-    return sorted(episodes, key=lambda e: (e.season, e.episode))
+    anime = str(series[0].get("seriesType") or "").lower() == ANIME_SERIES_TYPE
+    return SeriesListing(anime, sorted(episodes, key=lambda e: (e.season, e.episode)))
+
+
+async def sonarr_series_episodes(tvdb_id: int) -> list[Episode]:
+    """The episodes of `sonarr_series_listing`."""
+    return (await sonarr_series_listing(tvdb_id)).episodes
 
 
 async def sonarr_episodes(tvdb_id: int, season: int) -> list[Episode]:
